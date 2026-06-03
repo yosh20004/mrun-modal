@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import pathlib
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import tomllib
+
+
+DEFAULT_CONFIG = "mrun.toml"
+SENSITIVE_ENV_RE = re.compile(
+    r"(api[_-]?key|auth|bearer|credential|passwd|password|secret|token)",
+    re.IGNORECASE,
+)
+SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+
+
+def find_config(explicit: str | None) -> pathlib.Path:
+    if explicit:
+        path = pathlib.Path(explicit).expanduser()
+        if not path.is_absolute():
+            path = pathlib.Path.cwd() / path
+        path = path.resolve()
+        if not path.is_file():
+            raise SystemExit(f"Recipe file not found: {path}")
+        return path
+
+    cwd = pathlib.Path.cwd().resolve()
+    for candidate in (cwd, *cwd.parents):
+        path = candidate / DEFAULT_CONFIG
+        if path.is_file():
+            return path
+    raise SystemExit(f"Could not find {DEFAULT_CONFIG}. Use --recipe path/to.toml.")
+
+
+def load_profile(path: pathlib.Path, profile: str | None) -> dict:
+    try:
+        with path.open("rb") as f:
+            data = tomllib.load(f)
+    except tomllib.TOMLDecodeError as exc:
+        raise SystemExit(f"Invalid TOML in {path}: {exc}") from exc
+
+    profiles = data.get("profile")
+    if not isinstance(profiles, dict):
+        raise SystemExit(f"{path} must contain [profile.<name>] sections.")
+
+    name = profile or data.get("default")
+    if not name:
+        if len(profiles) == 1:
+            name = next(iter(profiles))
+        else:
+            raise SystemExit("Multiple profiles found; set default = '<name>' or pass --profile.")
+
+    if not isinstance(name, str) or not name:
+        raise SystemExit("Profile name must be a non-empty string.")
+    if name not in profiles:
+        raise SystemExit(f"Profile '{name}' not found in {path}.")
+
+    cfg = dict(profiles[name])
+    cfg["profile"] = name
+    cfg["config_path"] = str(path)
+    cfg["project_root"] = str(path.parent)
+    return normalize_config(cfg)
+
+
+def normalize_config(cfg: dict) -> dict:
+    defaults = {
+        "app": f"mrun-{cfg.get('profile', 'default')}",
+        "image": "nvidia/cuda:13.1.0-devel-ubuntu22.04",
+        "python": "3.12",
+        "gpu": "H100",
+        "cpu": 4.0,
+        "memory": 16384,
+        "timeout": 1200,
+        "scaledown_window": 300,
+        "remote_workdir": "/workspace/project",
+        "cache_mount": "/cache",
+        "volume": f"mrun-{cfg.get('profile', 'default')}-cache",
+        "apt": [],
+        "pip": [],
+        "env": {},
+        "ignore": [
+            ".git",
+            ".modal",
+            ".venv",
+            ".ruff_cache",
+            ".agents",
+            ".codex",
+            "**/__pycache__",
+            "**/*.pyc",
+        ],
+    }
+    out = defaults | cfg
+    for key in ("profile", "app", "image", "python", "gpu", "volume", "remote_workdir", "cache_mount"):
+        if not isinstance(out[key], str) or not out[key]:
+            raise SystemExit(f"'{key}' must be a non-empty string.")
+    for key in ("apt", "pip", "ignore"):
+        if not isinstance(out[key], list) or not all(isinstance(x, str) for x in out[key]):
+            raise SystemExit(f"'{key}' must be a list of strings.")
+    if not isinstance(out["env"], dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in out["env"].items()
+    ):
+        raise SystemExit("'env' must be a table of string keys and values.")
+    out["project_root"] = str(pathlib.Path(out["project_root"]).expanduser().resolve())
+    project_root = pathlib.Path(out["project_root"])
+    if not project_root.is_dir():
+        raise SystemExit(f"Project root is not a directory: {project_root}")
+    for key in ("cpu", "memory", "timeout", "scaledown_window"):
+        try:
+            value = float(out[key]) if key == "cpu" else int(out[key])
+        except (TypeError, ValueError) as exc:
+            raise SystemExit(f"'{key}' must be numeric.") from exc
+        if value <= 0:
+            raise SystemExit(f"'{key}' must be greater than zero.")
+        out[key] = value
+    return out
+
+
+def apply_overrides(cfg: dict, args: argparse.Namespace) -> dict:
+    out = dict(cfg)
+    for cli_name, cfg_name in (
+        ("app", "app"),
+        ("cache_volume", "volume"),
+        ("gpu", "gpu"),
+        ("timeout", "timeout"),
+    ):
+        value = getattr(args, cli_name)
+        if value is not None:
+            out[cfg_name] = value
+    return normalize_config(out)
+
+
+def find_modal(explicit: str | None, project_root: pathlib.Path) -> pathlib.Path:
+    if explicit:
+        path = pathlib.Path(explicit).expanduser().resolve()
+        if not path.exists():
+            raise SystemExit(f"Modal executable not found: {path}")
+        return path
+
+    candidates = [
+        pathlib.Path(__file__).resolve().with_name("modal"),
+        project_root / ".modal" / "bin" / "modal",
+    ]
+    if found := shutil.which("modal"):
+        candidates.append(pathlib.Path(found))
+
+    for candidate in candidates:
+        if candidate.exists():
+            return candidate.resolve()
+    raise SystemExit("Modal executable not found. Use --modal-bin.")
+
+
+def build_adapter(config: dict) -> pathlib.Path:
+    encoded = base64.b64encode(
+        json.dumps(config, sort_keys=True, separators=(",", ":")).encode()
+    ).decode()
+    digest = hashlib.sha256(encoded.encode()).hexdigest()[:16]
+    out_dir = pathlib.Path(tempfile.gettempdir()) / "mrun-adapters"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir.chmod(0o700)
+    safe_profile = SAFE_FILENAME_RE.sub("_", config["profile"]).strip("._") or "profile"
+    adapter = out_dir / f"{safe_profile}-{digest}.py"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    with os.fdopen(os.open(adapter, flags, 0o600), "w", encoding="utf-8") as f:
+        f.write(ADAPTER_TEMPLATE.replace("__MRUN_CONFIG_B64__", encoded))
+    adapter.chmod(0o600)
+    return adapter
+
+
+def printable_config(config: dict, *, show_secrets: bool = False) -> dict:
+    out = dict(config)
+    env = dict(out.get("env", {}))
+    if not show_secrets:
+        env = {
+            key: ("<redacted>" if SENSITIVE_ENV_RE.search(key) else value)
+            for key, value in env.items()
+        }
+    out["env"] = env
+    return out
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Run a command in a Modal container described by a local TOML recipe.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""examples:
+  mrun smoke
+  mrun -- python examples/blackwell/tutorial_tma/tma_v0.py --M 512 --N 128
+  mrun --recipe ./mrun.toml --profile cuda --gpu H100 -- python train.py
+
+minimal mrun.toml:
+  default = "cuda"
+
+  [profile.cuda]
+  app = "mrun-cuda-dev"
+  image = "nvidia/cuda:13.1.0-devel-ubuntu22.04"
+  python = "3.12"
+  gpu = "H100"
+  volume = "mrun-cuda-cache"
+  apt = ["build-essential", "git"]
+  pip = ["numpy"]
+""",
+    )
+    parser.add_argument("--recipe", help="TOML recipe path. Defaults to mrun.toml.")
+    parser.add_argument("--profile", help="Profile name inside the recipe.")
+    parser.add_argument("--modal-bin", help="Modal executable path.")
+    parser.add_argument("--app", help="Override app name.")
+    parser.add_argument("--cache-volume", help="Override cache volume name.")
+    parser.add_argument("--gpu", help="Override GPU type/count, e.g. H100 or A100:2.")
+    parser.add_argument("--timeout", type=int, help="Override function timeout seconds.")
+    parser.add_argument("--dry-run", action="store_true", help="Print Modal command without running.")
+    parser.add_argument("--print-config", action="store_true", help="Print normalized runtime config JSON.")
+    parser.add_argument(
+        "--show-secrets",
+        action="store_true",
+        help="Do not redact sensitive-looking environment values in printed config.",
+    )
+    parser.add_argument(
+        "command",
+        nargs=argparse.REMAINDER,
+        help="Remote command after --, for example: -- python train.py",
+    )
+    args = parser.parse_args()
+    if args.command and args.command[0] == "--":
+        args.command = args.command[1:]
+    args.smoke = args.command == ["smoke"]
+    if not args.smoke and not args.print_config and not args.command:
+        parser.error("missing remote command; use -- python script.py or run `mrun smoke`")
+    return args
+
+
+def main() -> int:
+    args = parse_args()
+    config_path = find_config(args.recipe)
+    config = apply_overrides(load_profile(config_path, args.profile), args)
+    project_root = pathlib.Path(config["project_root"])
+    modal_bin = find_modal(args.modal_bin, project_root)
+    adapter = build_adapter(config)
+
+    if args.print_config or args.smoke:
+        print(
+            json.dumps(
+                printable_config(config, show_secrets=args.show_secrets),
+                indent=2,
+                sort_keys=True,
+            )
+        )
+    if args.smoke:
+        print(f"adapter={adapter}")
+        print(f"modal={modal_bin}")
+        return 0
+    if args.print_config and not args.command:
+        return 0
+
+    modal_cmd = [
+        str(modal_bin),
+        "run",
+        str(adapter),
+        "--cmd-json",
+        json.dumps(args.command),
+    ]
+    if args.dry_run:
+        print("mrun remote: " + shlex.join(args.command), file=sys.stderr)
+        print("mrun modal: " + shlex.join(modal_cmd), file=sys.stderr)
+        return 0
+    return subprocess.run(modal_cmd, cwd=project_root).returncode
+
+
+ADAPTER_TEMPLATE = r'''
+from __future__ import annotations
+
+import base64
+import json
+import os
+import pathlib
+import shlex
+import subprocess
+
+import modal
+
+
+CONFIG = json.loads(base64.b64decode("__MRUN_CONFIG_B64__").decode())
+CACHE_MOUNT = CONFIG["cache_mount"]
+REMOTE_WORKDIR = CONFIG["remote_workdir"]
+
+
+app = modal.App(CONFIG["app"])
+cache_volume = modal.Volume.from_name(CONFIG["volume"], create_if_missing=True)
+
+image = modal.Image.from_registry(
+    CONFIG["image"],
+    add_python=CONFIG["python"],
+)
+if CONFIG["apt"]:
+    image = image.apt_install(*CONFIG["apt"])
+if CONFIG["pip"]:
+    image = image.pip_install(*CONFIG["pip"])
+if CONFIG["env"]:
+    image = image.env(CONFIG["env"])
+
+image = image.add_local_dir(
+    CONFIG["project_root"],
+    remote_path=REMOTE_WORKDIR,
+    copy=False,
+    ignore=CONFIG["ignore"],
+)
+
+
+@app.function(
+    image=image,
+    gpu=CONFIG["gpu"],
+    cpu=float(CONFIG["cpu"]),
+    memory=int(CONFIG["memory"]),
+    timeout=int(CONFIG["timeout"]),
+    scaledown_window=int(CONFIG["scaledown_window"]),
+    volumes={CACHE_MOUNT: cache_volume},
+)
+def run_command(command: list[str]) -> int:
+    pathlib.Path(CACHE_MOUNT).mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONPATH"] = REMOTE_WORKDIR + os.pathsep + env.get("PYTHONPATH", "")
+    for key, value in CONFIG["env"].items():
+        env[key] = value
+
+    print(f"workdir={REMOTE_WORKDIR}")
+    print("$ " + shlex.join(command), flush=True)
+    try:
+        proc = subprocess.run(command, cwd=REMOTE_WORKDIR, env=env)
+        return proc.returncode
+    finally:
+        cache_volume.commit()
+
+
+@app.local_entrypoint()
+def main(cmd_json: str) -> None:
+    command = json.loads(cmd_json)
+    if not isinstance(command, list) or not all(isinstance(item, str) for item in command):
+        raise ValueError("cmd_json must encode a list[str]")
+    returncode = run_command.remote(command)
+    if returncode != 0:
+        raise SystemExit(returncode)
+'''
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

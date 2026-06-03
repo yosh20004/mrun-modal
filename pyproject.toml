@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mrun-modal"
+version = "0.1.0"
+description = "Minimal Modal runner for ordinary Python commands."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["modal"]
+
+[tool.setuptools]
+py-modules = []
+script-files = ["mrun"]

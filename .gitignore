@@ -1,0 +1,17 @@
+.agents/
+.codex/
+.modal/
+.venv/
+venv/
+env/
+envs/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+mrun.local.toml
+*.log
