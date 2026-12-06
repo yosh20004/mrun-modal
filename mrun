@@ -101,9 +101,14 @@ def normalize_config(cfg: dict) -> dict:
         ],
     }
     out = defaults | cfg
-    for key in ("profile", "app", "image", "python", "gpu", "volume", "remote_workdir", "cache_mount"):
+    for key in ("profile", "app", "image", "python", "volume", "remote_workdir", "cache_mount"):
         if not isinstance(out[key], str) or not out[key]:
             raise SystemExit(f"'{key}' must be a non-empty string.")
+    gpu = out["gpu"]
+    if gpu is None or gpu is False or (isinstance(gpu, str) and gpu.strip().lower() in ("", "none", "null", "false")):
+        out["gpu"] = None
+    elif not isinstance(gpu, str):
+        raise SystemExit("'gpu' must be a non-empty string, false, or 'none'.")
     for key in ("apt", "pip", "ignore"):
         if not isinstance(out[key], list) or not all(isinstance(x, str) for x in out[key]):
             raise SystemExit(f"'{key}' must be a list of strings.")
@@ -216,7 +221,7 @@ minimal mrun.toml:
     parser.add_argument("--modal-bin", help="Modal executable path.")
     parser.add_argument("--app", help="Override app name.")
     parser.add_argument("--cache-volume", help="Override cache volume name.")
-    parser.add_argument("--gpu", help="Override GPU type/count, e.g. H100 or A100:2.")
+    parser.add_argument("--gpu", help="Override GPU type/count, e.g. H100, A100:2, or 'none' for CPU-only.")
     parser.add_argument("--timeout", type=int, help="Override function timeout seconds.")
     parser.add_argument("--dry-run", action="store_true", help="Print Modal command without running.")
     parser.add_argument("--print-config", action="store_true", help="Print normalized runtime config JSON.")
